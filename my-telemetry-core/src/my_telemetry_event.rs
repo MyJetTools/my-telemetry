@@ -8,6 +8,10 @@ pub struct TelemetryEvent {
     pub success: Option<String>,
     pub fail: Option<String>,
     pub tags: Option<Vec<TelemetryEventTag>>,
+    /// The place of the event among the events of its process, taken as it started: the
+    /// clocks of the services a process goes through differ, `started` orders its events
+    /// only within one service. From 1; 0 - not numbered.
+    pub no: u64,
 }
 
 #[derive(Clone, Debug)]

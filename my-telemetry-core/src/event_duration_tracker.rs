@@ -1,9 +1,12 @@
 use rust_extensions::{date_time::DateTimeAsMicroseconds, StrOrString};
 
-use crate::{my_telemetry_event::TelemetryEventTag, MyTelemetryContext, TelemetryEvent};
+use crate::{my_telemetry_event::TelemetryEventTag, EventNumbers, MyTelemetryContext};
 
 pub struct EventDurationTracker {
     pub my_telemetry: MyTelemetryContext,
+    /// Taken of the processes of `my_telemetry` as the tracking started - before the events
+    /// which start within it - and written as it is dropped
+    pub numbers: EventNumbers,
     pub event_name: Option<StrOrString<'static>>,
     pub started: DateTimeAsMicroseconds,
     pub ok_result: Option<StrOrString<'static>>,
@@ -19,8 +22,10 @@ impl EventDurationTracker {
     ) -> Self {
         let event_name = event_name.into();
         let now = DateTimeAsMicroseconds::now();
+        let my_telemetry = MyTelemetryContext::Single(now.unix_microseconds);
         Self {
-            my_telemetry: MyTelemetryContext::Single(now.unix_microseconds),
+            numbers: my_telemetry.take_event_numbers(),
+            my_telemetry,
             event_name: Some(event_name),
             started: now,
             ok_result,
@@ -73,58 +78,152 @@ impl Drop for EventDurationTracker {
             return;
         }
 
-        let mut success = self.ok_result.take().map(|itm| itm.to_string());
+        let Some(event_name) = self.event_name.take() else {
+            return;
+        };
+
         let fail = self.fail_result.take();
 
-        if fail.is_some() {
-            success = None;
-        } else if success.is_none() {
-            success = Some("Duration tracking".to_string());
-        }
+        let success = if fail.is_some() {
+            None
+        } else {
+            Some(match self.ok_result.take() {
+                Some(ok_result) => ok_result.to_string(),
+                None => "Duration tracking".to_string(),
+            })
+        };
 
-        if let Some(event_name) = self.event_name.take() {
-            match &self.my_telemetry {
-                MyTelemetryContext::Single(process_id) => {
-                    let event = TelemetryEvent {
-                        process_id: *process_id,
-                        started: self.started.unix_microseconds,
-                        finished: DateTimeAsMicroseconds::now().unix_microseconds,
-                        data: event_name.as_str().to_string(),
-                        success,
-                        fail,
-                        tags: None,
-                    };
-                    tokio::spawn(async move {
-                        crate::TELEMETRY_INTERFACE
-                            .write_telemetry_event(event)
-                            .await
-                    });
-                }
-                MyTelemetryContext::Multiple(ids) => {
-                    let mut events = Vec::with_capacity(ids.len());
+        crate::TELEMETRY_INTERFACE.write_event(
+            &self.my_telemetry,
+            self.started,
+            event_name.as_str().to_string(),
+            success,
+            fail,
+            self.tags.take(),
+            &self.numbers,
+        );
+    }
+}
 
-                    for process_id in ids {
-                        let event = TelemetryEvent {
-                            process_id: *process_id,
-                            started: self.started.unix_microseconds,
-                            finished: DateTimeAsMicroseconds::now().unix_microseconds,
-                            data: event_name.as_str().to_string(),
-                            success: success.clone(),
-                            fail: fail.clone(),
-                            tags: None,
-                        };
+#[cfg(test)]
+mod tests {
+    use std::sync::{atomic::Ordering, Mutex, MutexGuard};
 
-                        events.push(event);
-                    }
-                    tokio::spawn(async move {
-                        crate::TELEMETRY_INTERFACE
-                            .write_telemetry_events(events)
-                            .await
-                    });
-                }
+    use super::*;
+    use crate::{TelemetryEvent, TELEMETRY_INTERFACE};
 
-                MyTelemetryContext::Empty => {}
-            }
-        }
+    /// A tracker writes into the telemetry of the process: the tests which read it go one
+    /// at a time
+    static TELEMETRY_OF_THE_PROCESS: Mutex<()> = Mutex::new(());
+
+    fn telemetry_of_the_process() -> MutexGuard<'static, ()> {
+        let guard = TELEMETRY_OF_THE_PROCESS
+            .lock()
+            .unwrap_or_else(|err| err.into_inner());
+
+        TELEMETRY_INTERFACE
+            .writer_is_set
+            .store(true, Ordering::Relaxed);
+        TELEMETRY_INTERFACE
+            .telemetry_collector
+            .lock()
+            .clear_events();
+
+        guard
+    }
+
+    fn written() -> Vec<TelemetryEvent> {
+        TELEMETRY_INTERFACE
+            .telemetry_collector
+            .lock()
+            .get_events()
+            .unwrap_or_default()
+    }
+
+    #[test]
+    fn a_tracker_started_first_and_dropped_last_gets_the_lowest_number() {
+        const PROCESS: i64 = 1_700_000_000_000_301;
+
+        let _telemetry = telemetry_of_the_process();
+        let ctx = MyTelemetryContext::Single(PROCESS);
+
+        let parent = ctx.start_event_tracking("parent");
+        let child = ctx.start_event_tracking("child");
+
+        TELEMETRY_INTERFACE.write_success(
+            &ctx,
+            DateTimeAsMicroseconds::now(),
+            "leaf".to_string(),
+            "ok".to_string(),
+            None,
+        );
+
+        drop(child);
+        drop(parent);
+
+        let written: Vec<_> = written()
+            .into_iter()
+            .map(|event| (event.process_id, event.no, event.data))
+            .collect();
+
+        assert_eq!(
+            vec![
+                (PROCESS, 3, "leaf".to_string()),
+                (PROCESS, 2, "child".to_string()),
+                (PROCESS, 1, "parent".to_string()),
+            ],
+            written
+        );
+    }
+
+    #[test]
+    fn a_tracker_writes_its_result_and_its_tags() {
+        const PROCESS: i64 = 1_700_000_000_000_302;
+
+        let _telemetry = telemetry_of_the_process();
+        let ctx = MyTelemetryContext::Single(PROCESS);
+
+        let mut tracker = ctx.start_event_tracking("event").add_tag("key", "value");
+        tracker.set_fail_result("failed".to_string());
+        drop(tracker);
+
+        let written = written();
+        assert_eq!(1, written.len());
+
+        let event = &written[0];
+        assert_eq!(1, event.no);
+        assert_eq!(None, event.success);
+        assert_eq!(Some("failed"), event.fail.as_deref());
+
+        let tags: Vec<_> = event
+            .tags
+            .iter()
+            .flatten()
+            .map(|tag| (tag.key.as_str(), tag.value.as_str()))
+            .collect();
+        assert_eq!(vec![("key", "value")], tags);
+    }
+
+    #[test]
+    fn a_tracker_of_an_empty_context_writes_nothing() {
+        let _telemetry = telemetry_of_the_process();
+
+        let tracker = MyTelemetryContext::Empty.start_event_tracking("event");
+        assert!(tracker.numbers.is_empty());
+        drop(tracker);
+
+        assert!(written().is_empty());
+    }
+
+    #[test]
+    fn a_new_tracker_numbers_its_new_process_from_1() {
+        let mut tracker = MyTelemetryContext::start_duration_tracking("event");
+        tracker.ignore_this_event();
+
+        let MyTelemetryContext::Single(process_id) = tracker.my_telemetry else {
+            panic!("A new tracker starts a process");
+        };
+
+        assert_eq!(1, tracker.numbers.get(process_id));
     }
 }

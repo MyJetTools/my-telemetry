@@ -38,6 +38,7 @@ pub async fn write_as_http(
             fail: itm.fail,
             ip: None,
             tags,
+            no: itm.no,
         };
 
         json_model.push(json_item);
@@ -79,6 +80,8 @@ pub struct TelemetryHttpModel {
     pub fail: Option<String>,
     pub ip: Option<String>,
     pub tags: Option<Vec<TelemetryHttpTag>>,
+    /// The place of the event among the events of its process, from 1; 0 - not numbered
+    pub no: u64,
 }
 #[derive(Serialize)]
 pub struct TelemetryHttpTag {
@@ -173,6 +176,10 @@ mod tests {
     }
 
     async fn write_and_get_the_request(product: Option<&str>) -> HttpRequest {
+        write_events_and_get_the_request(product, 0).await
+    }
+
+    async fn write_events_and_get_the_request(product: Option<&str>, no: u64) -> HttpRequest {
         let listener = TcpListener::bind("127.0.0.1:0").unwrap();
 
         let conn_string = TelemetryConnString {
@@ -190,6 +197,7 @@ mod tests {
             success: Some("ok".to_string()),
             fail: None,
             tags: None,
+            no,
         };
 
         assert!(write_as_http(&conn_string, "my-service", vec![event]).await);
@@ -217,5 +225,15 @@ mod tests {
 
         assert!(request.header(PRODUCT_SCOPE_HEADER).is_empty());
         assert!(request.first_line.starts_with("POST /api/add "));
+    }
+
+    #[tokio::test]
+    async fn the_number_of_the_event_is_in_its_json() {
+        let request = write_events_and_get_the_request(None, 7).await;
+        assert!(request.body.contains("\"no\":7"), "{}", request.body);
+
+        // 0 - not numbered
+        let request = write_events_and_get_the_request(None, 0).await;
+        assert!(request.body.contains("\"no\":0"), "{}", request.body);
     }
 }

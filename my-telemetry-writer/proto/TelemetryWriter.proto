@@ -19,6 +19,13 @@ message TelemetryGrpcEvent {
     optional string Success = 6;
     optional string Fail = 7;
     repeated EventGrpcTag Tags = 8;
+    // The place of the event among the events of its process. The clocks of the services
+    // a process goes through differ, the microseconds of StartedAt order its events only
+    // within one service; this orders them all. A writer takes the next number as the
+    // event starts; the process carries the last number taken from service to service and
+    // back - the `process-no` header beside `process-id`. Numbers start at 1; 0 - not
+    // numbered, a writer from before them.
+    uint64 No = 9;
 }
 
 service TelemetryWriter {

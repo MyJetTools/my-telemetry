@@ -1,6 +1,6 @@
 use rust_extensions::{date_time::DateTimeAsMicroseconds, StrOrString};
 
-use crate::EventDurationTracker;
+use crate::{EventDurationTracker, EventNumbers};
 
 #[derive(Debug, Clone)]
 pub enum MyTelemetryContext {
@@ -38,6 +38,7 @@ impl MyTelemetryContext {
     ) -> EventDurationTracker {
         EventDurationTracker {
             my_telemetry: self.clone(),
+            numbers: self.take_event_numbers(),
             event_name: Some(event_name.into()),
             started: DateTimeAsMicroseconds::now(),
             ok_result: None,
@@ -62,6 +63,29 @@ impl MyTelemetryContext {
 
     pub fn restore(process_id: i64) -> Self {
         Self::Single(process_id)
+    }
+
+    /// Takes the next number of each process of the context: the numbers of an event which
+    /// starts now, to be written with it when it ends - see
+    /// [`crate::TelemetryInterface::write_success_with_numbers`]. Take them as the event
+    /// starts, not as it ends: a parent must come before its children.
+    pub fn take_event_numbers(&self) -> EventNumbers {
+        crate::process_numbers::take_event_numbers(self)
+    }
+
+    /// The value of the [`crate::PROCESS_NO_HEADER`] header to send with a request - or to
+    /// answer one with: the last number taken of each process of the context. `None` - for
+    /// `Empty`, or nothing taken yet.
+    pub fn get_process_no_header(&self) -> Option<String> {
+        crate::process_numbers::get_process_no_header(self)
+    }
+
+    /// Moves the counters of the processes on to the numbers of a
+    /// [`crate::PROCESS_NO_HEADER`] value: what a request comes with - before its event
+    /// takes a number - or what the response to one does. A number not above its counter,
+    /// and a pair which does not read, is skipped.
+    pub fn go_on_from_process_no_header(value: &str) {
+        crate::process_numbers::go_on_from_process_no_header(value)
     }
 
     pub fn merge_process(&mut self, other: &MyTelemetryContext) {

@@ -88,6 +88,7 @@ impl GrpcClient {
                 } else {
                     vec![]
                 },
+                no: item.no,
             });
         }
 
@@ -169,8 +170,8 @@ mod tests {
 
     use super::*;
 
-    /// What an upload came with: its `scope` and how many events
-    type Upload = (Option<String>, usize);
+    /// What an upload came with: its `scope` and the number of each of its events
+    type Upload = (Option<String>, Vec<u64>);
 
     struct TelemetryServer {
         uploads: UnboundedSender<Upload>,
@@ -189,13 +190,13 @@ mod tests {
                 .map(|value| value.to_string());
 
             let mut events = request.into_inner();
-            let mut amount = 0;
+            let mut numbers = Vec::new();
 
-            while events.message().await?.is_some() {
-                amount += 1;
+            while let Some(event) = events.message().await? {
+                numbers.push(event.no);
             }
 
-            self.uploads.send((scope, amount)).unwrap();
+            self.uploads.send((scope, numbers)).unwrap();
 
             Ok(tonic::Response::new(()))
         }
@@ -220,7 +221,7 @@ mod tests {
         (url, receiver)
     }
 
-    fn event() -> TelemetryEvent {
+    fn event(no: u64) -> TelemetryEvent {
         TelemetryEvent {
             process_id: 1,
             started: 10,
@@ -229,6 +230,7 @@ mod tests {
             success: Some("ok".to_string()),
             fail: None,
             tags: None,
+            no,
         }
     }
 
@@ -244,7 +246,7 @@ mod tests {
         assert!(client.is_grpc(conn_string.url.as_str()).await);
         assert!(
             client
-                .write_events("my-service", &conn_string, vec![event(), event()])
+                .write_events("my-service", &conn_string, vec![event(7), event(0)])
                 .await
         );
 
@@ -259,7 +261,7 @@ mod tests {
         let (scope, events) = upload_and_get_what_came(Some("my-product")).await;
 
         assert_eq!(Some("my-product"), scope.as_deref());
-        assert_eq!(2, events);
+        assert_eq!(2, events.len());
     }
 
     #[tokio::test]
@@ -267,6 +269,14 @@ mod tests {
         let (scope, events) = upload_and_get_what_came(None).await;
 
         assert_eq!(None, scope);
-        assert_eq!(2, events);
+        assert_eq!(2, events.len());
+    }
+
+    #[tokio::test]
+    async fn the_number_of_each_event_is_sent() {
+        let (_, numbers) = upload_and_get_what_came(None).await;
+
+        // 0 - not numbered
+        assert_eq!(vec![7, 0], numbers);
     }
 }
