@@ -1,7 +1,16 @@
 use my_telemetry_core::TelemetryEvent;
 use serde::*;
 
-pub async fn write_as_http(url: &str, app_name: &str, to_write: Vec<TelemetryEvent>) -> bool {
+use crate::TelemetryConnString;
+
+/// The header my-telemetry-server reads the product scope of the telemetry from
+const PRODUCT_SCOPE_HEADER: &str = "scope";
+
+pub async fn write_as_http(
+    conn_string: &TelemetryConnString,
+    app_name: &str,
+    to_write: Vec<TelemetryEvent>,
+) -> bool {
     let mut json_model = Vec::with_capacity(to_write.len());
 
     for itm in to_write {
@@ -34,9 +43,15 @@ pub async fn write_as_http(url: &str, app_name: &str, to_write: Vec<TelemetryEve
         json_model.push(json_item);
     }
 
-    let flurl = flurl::FlUrl::new(url)
+    let mut flurl = flurl::FlUrl::new(conn_string.url.as_str())
         .append_path_segment("api")
-        .append_path_segment("add")
+        .append_path_segment("add");
+
+    if let Some(product) = conn_string.product.as_deref() {
+        flurl = flurl.with_header(PRODUCT_SCOPE_HEADER, product);
+    }
+
+    let flurl = flurl
         .post(flurl::body::HttpRequestBody::as_json(&json_model))
         .await;
 
@@ -69,4 +84,138 @@ pub struct TelemetryHttpModel {
 pub struct TelemetryHttpTag {
     pub key: String,
     pub value: String,
+}
+
+#[cfg(test)]
+mod tests {
+    use std::{
+        io::{Read, Write},
+        net::TcpListener,
+        sync::mpsc::{channel, Receiver},
+        time::Duration,
+    };
+
+    use super::*;
+
+    /// What a request came with: its first line, its headers - names in lower case - and
+    /// its body
+    struct HttpRequest {
+        first_line: String,
+        headers: Vec<(String, String)>,
+        body: String,
+    }
+
+    impl HttpRequest {
+        fn header(&self, name: &str) -> Vec<&str> {
+            self.headers
+                .iter()
+                .filter(|(header, _)| header == name)
+                .map(|(_, value)| value.as_str())
+                .collect()
+        }
+    }
+
+    /// Takes one request and answers it
+    fn start_server(listener: TcpListener) -> Receiver<HttpRequest> {
+        let (sender, receiver) = channel();
+
+        std::thread::spawn(move || {
+            let (mut stream, _) = listener.accept().unwrap();
+
+            let mut request = Vec::new();
+            let mut buffer = [0u8; 4096];
+
+            let head_len = loop {
+                if let Some(pos) = request.windows(4).position(|itm| itm == b"\r\n\r\n") {
+                    break pos + 4;
+                }
+
+                let read = stream.read(&mut buffer).unwrap();
+                assert!(read > 0, "Request is over before its headers are");
+                request.extend_from_slice(&buffer[..read]);
+            };
+
+            let head = std::str::from_utf8(&request[..head_len]).unwrap().to_string();
+
+            let headers: Vec<(String, String)> = head
+                .lines()
+                .skip(1)
+                .filter_map(|line| line.split_once(':'))
+                .map(|(name, value)| (name.trim().to_lowercase(), value.trim().to_string()))
+                .collect();
+
+            let content_length = headers
+                .iter()
+                .find(|(name, _)| name == "content-length")
+                .map(|(_, value)| value.parse::<usize>().unwrap())
+                .unwrap_or(0);
+
+            while request.len() < head_len + content_length {
+                let read = stream.read(&mut buffer).unwrap();
+                assert!(read > 0, "Request is over before its body is");
+                request.extend_from_slice(&buffer[..read]);
+            }
+
+            stream
+                .write_all(b"HTTP/1.1 204 No Content\r\nConnection: close\r\n\r\n")
+                .unwrap();
+
+            sender
+                .send(HttpRequest {
+                    first_line: head.lines().next().unwrap_or_default().to_string(),
+                    headers,
+                    body: String::from_utf8_lossy(&request[head_len..]).to_string(),
+                })
+                .unwrap();
+        });
+
+        receiver
+    }
+
+    async fn write_and_get_the_request(product: Option<&str>) -> HttpRequest {
+        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+
+        let conn_string = TelemetryConnString {
+            url: format!("http://{}", listener.local_addr().unwrap()),
+            product: product.map(|product| product.to_string()),
+        };
+
+        let server = start_server(listener);
+
+        let event = TelemetryEvent {
+            process_id: 1,
+            started: 10,
+            finished: 20,
+            data: "GET /orders".to_string(),
+            success: Some("ok".to_string()),
+            fail: None,
+            tags: None,
+        };
+
+        assert!(write_as_http(&conn_string, "my-service", vec![event]).await);
+
+        server.recv_timeout(Duration::from_secs(5)).unwrap()
+    }
+
+    #[tokio::test]
+    async fn the_product_is_sent_as_scope_header() {
+        let request = write_and_get_the_request(Some("my-product")).await;
+
+        assert_eq!(vec!["my-product"], request.header(PRODUCT_SCOPE_HEADER));
+
+        assert!(
+            request.first_line.starts_with("POST /api/add "),
+            "{}",
+            request.first_line
+        );
+        assert!(request.body.contains("\"serviceName\":\"my-service\""), "{}", request.body);
+    }
+
+    #[tokio::test]
+    async fn no_product_no_scope_header() {
+        let request = write_and_get_the_request(None).await;
+
+        assert!(request.header(PRODUCT_SCOPE_HEADER).is_empty());
+        assert!(request.first_line.starts_with("POST /api/add "));
+    }
 }

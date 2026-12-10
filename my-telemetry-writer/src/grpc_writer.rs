@@ -4,11 +4,15 @@ use my_telemetry_core::TelemetryEvent;
 use tokio::sync::Mutex;
 use tonic::{transport::Channel, Request};
 
-use crate::writer_grpc::{
-    telemetry_writer_client::TelemetryWriterClient, EventGrpcTag, TelemetryGrpcEvent,
+use crate::{
+    writer_grpc::{telemetry_writer_client::TelemetryWriterClient, EventGrpcTag, TelemetryGrpcEvent},
+    TelemetryConnString,
 };
 
 const GRPC_TIMEOUT: Duration = Duration::from_secs(3);
+
+/// The metadata my-telemetry-server reads the product scope of the telemetry from
+const PRODUCT_SCOPE_METADATA: &str = "scope";
 
 pub struct GrpcClient {
     channel: Mutex<Option<TelemetryWriterClient<Channel>>>,
@@ -47,13 +51,13 @@ impl GrpcClient {
     pub async fn write_events(
         &self,
         service_name: &str,
-        url: String,
+        conn_string: &TelemetryConnString,
         to_write: Vec<TelemetryEvent>,
     ) -> bool {
         let mut write_access = self.channel.lock().await;
 
         if write_access.is_none() {
-            let channel = create_channel(url).await;
+            let channel = create_channel(conn_string.url.clone()).await;
             if channel.is_none() {
                 return false;
             }
@@ -87,7 +91,18 @@ impl GrpcClient {
             });
         }
 
-        let future = grpc_channel.upload(futures::stream::iter(grpc_items));
+        let mut request = Request::new(futures::stream::iter(grpc_items));
+
+        if let Some(product) = conn_string.product.as_deref() {
+            // A product is a-z, 0-9, '-' and '_': it is always a value of metadata
+            if let Ok(product) = product.parse() {
+                request
+                    .metadata_mut()
+                    .insert(PRODUCT_SCOPE_METADATA, product);
+            }
+        }
+
+        let future = grpc_channel.upload(request);
 
         let result = tokio::time::timeout(GRPC_TIMEOUT, future).await;
 
@@ -143,4 +158,115 @@ async fn ping(channel: &mut TelemetryWriterClient<Channel>) -> bool {
     }
 
     true
+}
+
+#[cfg(test)]
+mod tests {
+    use tokio::sync::mpsc::{unbounded_channel, UnboundedReceiver, UnboundedSender};
+    use tonic::transport::{server::TcpIncoming, Server};
+
+    use crate::writer_grpc::telemetry_writer_server::{TelemetryWriter, TelemetryWriterServer};
+
+    use super::*;
+
+    /// What an upload came with: its `scope` and how many events
+    type Upload = (Option<String>, usize);
+
+    struct TelemetryServer {
+        uploads: UnboundedSender<Upload>,
+    }
+
+    #[tonic::async_trait]
+    impl TelemetryWriter for TelemetryServer {
+        async fn upload(
+            &self,
+            request: Request<tonic::Streaming<TelemetryGrpcEvent>>,
+        ) -> Result<tonic::Response<()>, tonic::Status> {
+            let scope = request
+                .metadata()
+                .get(PRODUCT_SCOPE_METADATA)
+                .and_then(|value| value.to_str().ok())
+                .map(|value| value.to_string());
+
+            let mut events = request.into_inner();
+            let mut amount = 0;
+
+            while events.message().await?.is_some() {
+                amount += 1;
+            }
+
+            self.uploads.send((scope, amount)).unwrap();
+
+            Ok(tonic::Response::new(()))
+        }
+
+        async fn ping(&self, _: Request<()>) -> Result<tonic::Response<()>, tonic::Status> {
+            Ok(tonic::Response::new(()))
+        }
+    }
+
+    async fn start_server() -> (String, UnboundedReceiver<Upload>) {
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let url = format!("http://{}", listener.local_addr().unwrap());
+
+        let (uploads, receiver) = unbounded_channel();
+
+        tokio::spawn(
+            Server::builder()
+                .add_service(TelemetryWriterServer::new(TelemetryServer { uploads }))
+                .serve_with_incoming(TcpIncoming::from(listener)),
+        );
+
+        (url, receiver)
+    }
+
+    fn event() -> TelemetryEvent {
+        TelemetryEvent {
+            process_id: 1,
+            started: 10,
+            finished: 20,
+            data: "GET /orders".to_string(),
+            success: Some("ok".to_string()),
+            fail: None,
+            tags: None,
+        }
+    }
+
+    async fn upload_and_get_what_came(product: Option<&str>) -> Upload {
+        let (url, mut uploads) = start_server().await;
+
+        let conn_string = TelemetryConnString {
+            url,
+            product: product.map(|product| product.to_string()),
+        };
+
+        let client = GrpcClient::new();
+        assert!(client.is_grpc(conn_string.url.as_str()).await);
+        assert!(
+            client
+                .write_events("my-service", &conn_string, vec![event(), event()])
+                .await
+        );
+
+        tokio::time::timeout(Duration::from_secs(5), uploads.recv())
+            .await
+            .unwrap()
+            .unwrap()
+    }
+
+    #[tokio::test]
+    async fn the_product_is_sent_as_scope_metadata() {
+        let (scope, events) = upload_and_get_what_came(Some("my-product")).await;
+
+        assert_eq!(Some("my-product"), scope.as_deref());
+        assert_eq!(2, events);
+    }
+
+    #[tokio::test]
+    async fn no_product_no_scope_metadata() {
+        let (scope, events) = upload_and_get_what_came(None).await;
+
+        assert_eq!(None, scope);
+        assert_eq!(2, events);
+    }
 }

@@ -1,12 +1,25 @@
-use std::{sync::Arc, time::Duration};
+use std::{
+    sync::{
+        atomic::{AtomicI64, Ordering},
+        Arc,
+    },
+    time::Duration,
+};
 
-use rust_extensions::{Logger, MyTimer, MyTimerTick, RepeatTimerIteration, StrOrString};
+use rust_extensions::{
+    date_time::DateTimeAsMicroseconds, Logger, MyTimer, MyTimerTick, RepeatTimerIteration,
+    StrOrString,
+};
 
 use crate::{
     grpc_writer::GrpcClient,
     write_mode::{WriteMode, WriteModeKeeper},
-    MyTelemetrySettings,
+    MyTelemetrySettings, TelemetryConnString,
 };
+
+/// A connection string which does not read is said so this often: the timer reads it
+/// every second
+const INVALID_CONN_STRING_REPORT_SECONDS: i64 = 60;
 
 pub struct MyTelemetryWriter {
     telemetry_timer: Arc<TelemetryTimer>,
@@ -43,6 +56,8 @@ pub struct TelemetryTimer {
     app_name: StrOrString<'static>,
     write_mode: Arc<WriteModeKeeper>,
     grpc_client: GrpcClient,
+    /// Unix seconds
+    invalid_conn_string_reported: AtomicI64,
 }
 
 impl TelemetryTimer {
@@ -55,6 +70,31 @@ impl TelemetryTimer {
             write_mode: Arc::new(WriteModeKeeper::new()),
             grpc_client: GrpcClient::new(),
             settings,
+            invalid_conn_string_reported: AtomicI64::new(0),
+        }
+    }
+
+    /// Where the telemetry is written, as the settings say it now. `None` - it is not
+    /// written: the settings give no url, or one which does not read - which is said,
+    /// once a minute. Telemetry in a scope its service did not mean is worse than none.
+    async fn get_conn_string(&self) -> Option<TelemetryConnString> {
+        let conn_string = self.settings.get_telemetry_url().await?;
+
+        match TelemetryConnString::parse(conn_string.as_str()) {
+            Ok(conn_string) => Some(conn_string),
+            Err(err) => {
+                let now = DateTimeAsMicroseconds::now().unix_microseconds / 1_000_000;
+                let reported = self.invalid_conn_string_reported.load(Ordering::Relaxed);
+
+                if now - reported >= INVALID_CONN_STRING_REPORT_SECONDS {
+                    self.invalid_conn_string_reported
+                        .store(now, Ordering::Relaxed);
+
+                    eprintln!("Telemetry is not written: {}", err);
+                }
+
+                None
+            }
         }
     }
 
@@ -71,23 +111,19 @@ impl TelemetryTimer {
 #[async_trait::async_trait]
 impl MyTimerTick for TelemetryTimer {
     async fn tick(&self) -> RepeatTimerIteration {
-        let url = self.settings.get_telemetry_url().await;
-
-        if url.is_none() {
+        let Some(conn_string) = self.get_conn_string().await else {
             let mut write_access = my_telemetry_core::TELEMETRY_INTERFACE
                 .telemetry_collector
                 .lock();
             write_access.clear_events();
             return RepeatTimerIteration::WithInterval;
-        }
-
-        let url = url.unwrap();
+        };
 
         let to_write = {
             let write_mode = self.write_mode.get_write_mode();
 
             if write_mode.is_unknown() {
-                self.detect_write_mode(url.as_str()).await;
+                self.detect_write_mode(conn_string.url.as_str()).await;
             }
 
             let mut write_access = my_telemetry_core::TELEMETRY_INTERFACE
@@ -110,7 +146,7 @@ impl MyTimerTick for TelemetryTimer {
             WriteMode::Grpc => {
                 if !self
                     .grpc_client
-                    .write_events(self.app_name.as_str(), url, to_write)
+                    .write_events(self.app_name.as_str(), &conn_string, to_write)
                     .await
                 {
                     self.write_mode.set_write_mode(WriteMode::Unknown);
@@ -118,7 +154,7 @@ impl MyTimerTick for TelemetryTimer {
             }
             WriteMode::Http => {
                 if !crate::http_writer::write_as_http(
-                    url.as_str(),
+                    &conn_string,
                     self.app_name.as_str(),
                     to_write,
                 )
